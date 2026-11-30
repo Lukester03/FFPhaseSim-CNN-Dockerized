@@ -103,7 +103,16 @@ class TurbulenceModeler:
         self.pixel_scale = screen_physical_size / grid_size
         self.grnd_speed = grnd_speed
         self.v_rms = self.rms_velocity(0.0, 20.0)
-        self.b_val = optimize.brentq(lambda B: self.hv_fried_param(0, 20000, b_val = B) - self.r500, 0, 1e4)
+        self.b_val = self.set_r500(r500)
+
+    def set_r500(self, r500, gen_height=20000):
+        self.v_rms = self.rms_velocity(0.0, gen_height / 1000)
+        r_max = self.hv_fried_param(0, gen_height, b_val=0.0)
+        if not 0 < r500 < r_max:
+            raise ValueError(f"r500 = {r500} m is outside (0, {r_max:.4f}) m for this wind profile")
+        self.b_val = optimize.brentq(lambda B: self.hv_fried_param(0, gen_height, b_val=B) - r500, 0, 1e4)
+        self.r500 = r500
+        return self.b_val
 
     def rms_velocity(self, h1_km: float, h2_km: float):
         h = np.linspace(h1_km, h2_km, 2001)
@@ -292,15 +301,8 @@ class GPUDataGenerator:
         if self.z_rem <= 0:
             raise ValueError("target inside the atmosphere is not supported here")
         self.H = tf.constant(np.stack(sim.h_layers[:self.S]).astype(np.complex64))
- 
-        # ---- per-slab r0: same as all_screen_gen / phase_screen_gen ----
-        gen_h = np.linspace(0, sim.atmo_height, S_total + 1)
-        tm.v_rms = tm.rms_velocity(0.0, sim.atmo_height / 1000)
-        r0 = np.array([tm.layer_r0(gen_h[i], gen_h[i + 1])
-                       for i in range(S_total)])[:self.S]
-        self.r0 = r0
-        self.r0_scale = tf.constant((r0 ** (-5 / 6)).astype(np.float32))   # sqrt(r0^-5/3)
- 
+        self._set_layer_r0()
+
         # ---- screen PSDs (aotools ft_phase_screen / ft_sh_phase_screen) ----
         delta, L0 = tm.pixel_scale, tm.outer_scale
         fm = 5.92 / l0 / (2 * np.pi)
@@ -357,8 +359,30 @@ class GPUDataGenerator:
         self.mask_idx = tf.constant(np.flatnonzero(self.mask), dtype=tf.int64)
  
         self.rng = tf.random.Generator.from_seed(seed)
+    
+    def _set_layer_r0(self):
+        sim, tm = self.sim, self.sim.turb_model
+        gen_h = np.linspace(0, sim.atmo_height, sim.n_screens + 1)
+        r0 = np.array([tm.layer_r0(gen_h[i], gen_h[i + 1])
+                    for i in range(sim.n_screens)])[:self.S]
+        self.r0 = r0
+        self.r0_scale = tf.constant((r0 ** (-5 / 6)).astype(np.float32))
+        if self.S == sim.n_screens:             # the slabs must add up to the requested r500
+            total = (r0 ** (-5 / 3)).sum() ** (-3 / 5)
+            expected = tm.r500 * (sim.wavelength / 500e-9) ** (6 / 5)
+            if abs(total / expected - 1) > 0.01:
+                raise RuntimeError(f"layer r0 total {total:.4f} m, expected {expected:.4f} m")
+
+    def set_r500(self, r500):
+        """Change the turbulence strength without rebuilding the generator.
+        Returns the new tau0 if set_wind has already been called, else None."""
+        self.sim.turb_model.set_r500(r500, gen_height=self.sim.atmo_height)
+        self.sim.r500 = r500
+        self._set_layer_r0()
+        if hasattr(self, 'wind_angle'):         # wind speeds depend on B, so recompute them
+            return self.set_wind(self.wind_angle)
+        return None
  
-    # ------------------------------------------------------------------
     @tf.function
     def generate_screens(self, B, r0_scale):
         """[B, S, N, N] float32 phase screens in radians. r0_scale[n] = r0_n^(-5/6)."""
@@ -402,16 +426,21 @@ class GPUDataGenerator:
         ph = tf.complex(tf.cos(phases), tf.sin(phases))
         return tf.abs(tf.einsum('bl,bljk->bjk', ph, F)) ** 2
     
-    def set_wind(self, directions='aligned', seed=0):
+    def set_wind(self, directions='aligned', seed=0, max_step = np.pi/8, wind_scale = 1.0):
         """Wind velocity per layer, [S, 2] m/s as (vx, vy).
         directions: 'aligned' = every layer blows along +x; 'random' = an
         independent uniform azimuth per layer; or an array of S angles (rad).
         Returns tau0 from 6.88 sum_n (v_n tau / r0_n)^(5/3) = 1."""
-        speed = slab_wind_speeds(self.sim, self.S)
+        speed = slab_wind_speeds(self.sim, self.S) * wind_scale
         if isinstance(directions, str) and directions == 'aligned':
             ang = np.zeros(self.S)
         elif isinstance(directions, str) and directions == 'random':
             ang = np.random.default_rng(seed).uniform(0, 2 * np.pi, self.S)
+        elif isinstance(directions, str) and directions == 'walk':
+            rng = np.random.default_rng(seed)
+            steps = rng.uniform(-max_step, max_step, self.S)
+            steps[0] = rng.uniform(0, 2 * np.pi)
+            ang = np.mod(np.cumsum(steps), 2 * np.pi)
         else:
             ang = np.asarray(directions, dtype=np.float64)
         self.wind_speed, self.wind_angle = speed, ang
@@ -448,6 +477,10 @@ class GPUDataGenerator:
                               * tf.cast(self.amp_lo[p] * self.r0_scale[n], tf.complex64))
             lo.append(tf.stack(levels, axis=1))
         return tf.stack(hi, axis=1), tf.stack(lo, axis=1)
+    
+    def rescale_coeffs(self, hi_c, lo_c, old_scale, new_scale):
+        k = tf.cast(new_scale / old_scale, tf.complex64)              # one factor per layer
+        return hi_c * k[None, :, None, None], lo_c * k[None, :, None, None, None]
  
     @tf.function
     def screens_from_coeffs(self, hi_c, lo_c, shift, remove_mean=True):
@@ -575,6 +608,11 @@ def simulate_spgd(trace, cfg, rng):
     s = np.ones((G, B, L - 1))
     J_plus = np.zeros((G, B))
     hist = []                                           # (J+, J-, s) per iteration, for the delay
+    norm = cfg.get('norm', 'instant')         # 'instant' = old (J+ - J-)/(J+ + J-); 'ema' = running average
+    beta = min(1.0, 1.0 / (cfg.get('norm_tau', 0.5e-3) * cfg['f_iter']))   # weight of each new pair
+    J_floor = max(1.0, cfg['sigma_det'] ** 2) # photons; keeps the denominator above the noise
+    g_clip = cfg.get('g_clip', np.inf)        # optional hard limit on |g|
+    J_avg = None
     ratio_spgd = np.zeros((G, n_half))
     ratio_nn = np.zeros(n_half)
     ratio_zero = np.zeros(n_half)
@@ -596,8 +634,15 @@ def simulate_spgd(trace, cfg, rng):
  
         # ---- the metric SPGD measures ----
         if cfg['mode'] == 'beacon':
-            J = bucket_power_batch(M, eps_rx * full(a))
-            tx = eps_tx * full(u) + psi                 # transmit copies the undithered setting
+            if cfg.get('common_path', False):
+                # same modulators for beacon and transmit: both see the dither,
+                # the actuator lag and the same calibration error
+                ph = eps_rx * full(a)
+                J = bucket_power_batch(M, ph + psi if cfg.get('psi_common', False) else ph)
+                tx = ph + psi
+            else:
+                J = bucket_power_batch(M, eps_rx * full(a))   # old behaviour
+                tx = eps_tx * full(u) + psi
         else:
             tx = eps_tx * full(a) + psi                 # the transmit itself carries the dither
             v = interp_traces(t_c, v_c, t)
@@ -613,11 +658,18 @@ def simulate_spgd(trace, cfg, rng):
             if m >= 0:
                 Jp, Jn, s_old = hist[m]
                 tot = Jp + Jn
-                g = np.where(tot > 0, (Jp - Jn) / np.where(tot > 0, tot, 1.0), 0.0)
+                if norm == 'ema':
+                    if J_avg is None:                                   # first pair starts the average
+                        J_avg = np.maximum(tot / 2, J_floor)
+                    g = (Jp - Jn) / (2 * np.maximum(J_avg, J_floor))
+                    J_avg = J_avg + beta * (tot / 2 - J_avg)            # update after use
+                else:
+                    g = np.where(tot > 0, (Jp - Jn) / np.where(tot > 0, tot, 1.0), 0.0)
+                g = np.clip(g, -g_clip, g_clip)
                 u = u + gam * g[..., None] * s_old
-                if np.isfinite(R):                      # actuator stroke reset by 2 pi
+                if np.isfinite(R):                                      # actuator stroke reset by 2 pi
                     u = np.where(u > R, u - 2 * np.pi, np.where(u < -R, u + 2 * np.pi, u))
-                hist[m] = None                          # used; free it
+                hist[m] = None
  
         # ---- what the transmit actually delivers ----
         P_tx = bucket_power_batch(M, tx)                # [G, B]

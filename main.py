@@ -8,6 +8,7 @@ os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 warnings.filterwarnings('ignore')
 
 from datetime import datetime
+import itertools
 import h5py
 import numpy as np
 import pandas as pd
@@ -1025,19 +1026,19 @@ if choice == "spgd_eval":
         raise ValueError(f"{T * 1e3:.0f} ms is longer than the screen period "
                          f"{gen.max_time_s() * 1e3:.0f} ms; the turbulence would repeat")
     dtc = dtc_ms * 1e-3
-    K = int(round(T / dtc)) + 1
-    t_coarse = np.arange(K) * dtc
+    t_steps = int(round(T / dtc)) + 1
+    t_coarse = np.arange(t_steps) * dtc
     T = t_coarse[-1]
     wind = gen.wind.astype(np.float32)
     shift_at = lambda t: tf.constant((wind * t).astype(np.float32))
-    L = gen.L
-    outer = np.delete(np.arange(L), gen.center_idx)
+    laser_count = gen.L
+    outer = np.delete(np.arange(laser_count), gen.center_idx)
     cx = int(np.argmin(np.abs(gen.x_out - sim.target_position[0])))   # same pixel as the bucket centre
     cy = int(np.argmin(np.abs(gen.x_out - sim.target_position[1])))
     delay_iter = int(round((t_rt + lat_us * 1e-6) * f_iter))
     print(f"total r0 {(gen.r0 ** (-5 / 3)).sum() ** (-3 / 5) * 100:.1f} cm | tau0 (Kolmogorov) "
           f"{tau0 * 1e3:.2f} ms | {n_seq} sequences of {T * 1e3:.1f} ms | propagation every "
-          f"{dtc * 1e3:.2f} ms ({K} steps per sequence)")
+          f"{dtc * 1e3:.2f} ms ({t_steps} steps per sequence)")
     print(f"SPGD: {mode} metric, {f_iter / 1e3:.0f} kHz, measurement delay {delay_iter} iterations "
           f"({delay_iter / f_iter * 1e3:.3f} ms), {len(gains) * len(dithers)} gain/dither settings")
     if mode == 'target' and delay_iter * 2 >= T / (0.5 / f_iter):
@@ -1062,29 +1063,29 @@ if choice == "spgd_eval":
     steady_rows, n_done, t0 = [], 0, Timer.elapsed()
     interp_checked = False
     while n_done < n_seq:
-        B = min(batch, n_seq - n_done)
-        hi_c, lo_c = gen.draw_screen_coeffs(B)
-        M_c = np.zeros((K, B, L, L), np.complex128)
-        v_c = np.zeros((K, B, L), np.complex128)
-        Popt_c = np.zeros((K, B))
-        opt_ph0 = np.zeros((B, L))
-        P_window = np.zeros(B)
+        batch_size = min(batch, n_seq - n_done)
+        hi_c, lo_c = gen.draw_screen_coeffs(batch_size)
+        M_c = np.zeros((t_steps, batch_size, laser_count, laser_count), np.complex128)
+        v_c = np.zeros((t_steps, batch_size, laser_count), np.complex128)
+        Popt_c = np.zeros((t_steps, batch_size))
+        opt_ph0 = np.zeros((batch_size, laser_count))
+        P_window = np.zeros(batch_size)
         nn_ph, kappa = [], None
-        for k in range(K):
+        for k in range(t_steps):
             F, M = gen.far_fields(gen.screens_from_coeffs(hi_c, lo_c, shift_at(t_coarse[k])))
             Mk = M.numpy().astype(np.complex128)
             Mk = 0.5 * (Mk + np.conj(np.transpose(Mk, (0, 2, 1))))
             M_c[k] = Mk
             v_c[k] = F[:, :, cy, cx].numpy()
-            for b in range(B):
+            for b in range(batch_size):
                 ph, Popt_c[k, b], _ = optimal_phases_from_M(Mk[b], 100, gen.center_idx)
                 if k == 0:
                     opt_ph0[b] = ph
             if k == 0:
-                P_window = tf.reduce_sum(gen.images(F, tf.zeros([B, L], tf.float32)), axis=[1, 2]).numpy()
+                P_window = tf.reduce_sum(gen.images(F, tf.zeros([batch_size, laser_count], tf.float32)), axis=[1, 2]).numpy()
             if use_nn and k % frame_every == 0:
-                img = gen.images(F, tf.zeros([B, L], tf.float32)).numpy()
-                img = (np.stack([img, gen.images(F, tf.tile(tf.constant(div_ph[None]), [B, 1])).numpy()], -1)
+                img = gen.images(F, tf.zeros([batch_size, laser_count], tf.float32)).numpy()
+                img = (np.stack([img, gen.images(F, tf.tile(tf.constant(div_ph[None]), [batch_size, 1])).numpy()], -1)
                        if n_arms == 2 else img[..., None])
                 img = center_crop(img, crop)
                 if kappa is None:   # photons per unit intensity, fixed from the first frame
@@ -1093,18 +1094,18 @@ if choice == "spgd_eval":
                     kappa = (N_frame / n_arms) / img[..., 0].sum(axis=(1, 2)).mean()
                 nn_ph.append(predict_outer_phases(model, camera_frames(img, kappa, sigma_cam, rng),
                                                   norm_scale, crop=None))
-            print(f"  sequences {n_done + 1}-{n_done + B}: propagation step {k + 1}/{K}", end='\r', flush=True)
+            print(f"  sequences {n_done + 1}-{n_done + batch_size}: propagation step {k + 1}/{t_steps}", end='\r', flush=True)
  
         # ---- check the linear interpolation between propagation steps (first batch) ----
         if not interp_checked:
             errs = []
-            for k in np.linspace(0, K - 2, min(5, K - 1)).astype(int):
+            for k in np.linspace(0, t_steps - 2, min(5, t_steps - 1)).astype(int):
                 tm = t_coarse[k] + 0.5 * dtc
                 _, Md = gen.far_fields(gen.screens_from_coeffs(hi_c, lo_c, shift_at(tm)))
                 Md = Md.numpy().astype(np.complex128)
                 Mi = interp_traces(t_coarse, M_c, tm)
-                for b in range(B):
-                    for ph in (opt_ph0[b], rng.uniform(-np.pi, np.pi, L)):
+                for b in range(batch_size):
+                    for ph in (opt_ph0[b], rng.uniform(-np.pi, np.pi, laser_count)):
                         Pd = power(0.5 * (Md[b] + Md[b].conj().T), ph)
                         errs.append(abs(power(Mi[b], ph) - Pd) / Pd)
             errs = np.array(errs)
@@ -1114,7 +1115,7 @@ if choice == "spgd_eval":
  
         J_ref = (Popt_c[0].mean() if mode == 'beacon' else
                  np.mean([abs(np.exp(1j * opt_ph0[b]) @ v_c[0, b]) ** 2 * np.sum(abs(v_c[0, b]) ** 2)
-                          for b in range(B)]))
+                          for b in range(batch_size)]))
         trace = {'t': t_coarse, 'M': M_c, 'P_opt': Popt_c, 'v': v_c, 'outer': outer,
                  'nn': np.array(nn_ph) if use_nn else None,
                  't_frame': t_frame if use_nn else None, 'nn_latency': nn_lat if use_nn else None}
@@ -1128,12 +1129,12 @@ if choice == "spgd_eval":
             sums['ratio_nn'] = np.zeros_like(res['ratio_zero'])
             steady_s, steady_n = [], []
         for key in ('ratio_spgd', 'ratio_zero'):
-            sums[key] += res[key] * B
+            sums[key] += res[key] * batch_size
         if use_nn:
-            sums['ratio_nn'] += res['ratio_nn'] * B
+            sums['ratio_nn'] += res['ratio_nn'] * batch_size
             steady_n.append(res['steady_nn'])
         steady_s.append(res['steady_spgd'])
-        n_done += B
+        n_done += batch_size
         print(f"\n  {n_done}/{n_seq} sequences done ({(Timer.elapsed() - t0) / n_done:.1f} s each)")
  
     t_f = res['t']
@@ -1143,7 +1144,7 @@ if choice == "spgd_eval":
     bucket_frac = Popt_c[0].mean() / P_window.mean()
     print(f"\nphoton scale: {phi_rate:.3g} photons/s at the SPGD detector when corrected = "
           f"{phi_rate * 0.5 / f_iter:.3g} per measurement; the same beacon gives "
-          f"{phi_rate / bucket_frac * 2e-4:.3g} photons per 0.2 ms camera frame (photon_budget units)")
+          f"{phi_rate / bucket_frac * t_frame:.3g} photons per 0.2 ms camera frame (photon_budget units)")
     print(f"bucket power / optimum, mean over {n_seq} sequences "
           f"(steady state = t >= {t_burn * 1e3:.1f} ms, ± = sequence-to-sequence std error):")
     print(f"  {'gain':>6s} {'dither':>7s} {'0-1 ms':>8s} {'1-5 ms':>8s} {'steady':>8s}")
@@ -1193,4 +1194,117 @@ if choice == "spgd_eval":
     print(f"tables and plot: {out_dir}/spgd_*_{tag}.*")
 
 if choice == "headroom":
-    r500s = [0.1,0.15,0.2]
+    grid_N = 1024
+    grid_ssl = 20 # in 0.1mm
+    wind_dir = 'walk'
+    dist, mode, f_iter, t_rt = 384000000, 'beacon', 100e3, 0.0
+    seed = int(input("Random seed (use one never used for training data)?\n"))
+    T_ms = float(input("Sequence length in ms (blank = 90% of the screen period):\n") or 0)
+    dtc_ms = float(input("Propagation (coarse) time step in ms? (0.1)\n") or 0.1)
+    sigma_det = float(input("SPGD detector noise per sample in photoelectrons? (0)\n") or 0)
+    f_act_in = input("Actuator bandwidth in kHz (blank = ideal):\n").strip()
+    f_act = float(f_act_in) * 1e3 if f_act_in else np.inf
+    rng_in = input("Actuator range in rad before a 2 pi reset (blank = unlimited):\n").strip()
+    act_range = float(rng_in) if rng_in else np.inf
+    sigma_psi = float(input("Transmit-channel phase noise rms in rad? (0)\n") or 0)
+    f_psi = float(input("Transmit-channel phase noise bandwidth in Hz? (1000)\n") or 1000)
+    sigma_cal = float(input("Per-channel phase calibration error, rms fraction (e.g. 0.02)? (0)\n") or 0)
+    t_burn = float(input("Start of the steady-state average in ms? (5)\n") or 5) * 1e-3
+    lat_us = float(input("Detector + electronics latency per measurement in us? (0)\n") or 0)
+
+    r500_grid = [0.05, 0.1, 0.15, 0.2, 0.25]
+    speed_grid = [0.5, 1.0, 2.0]
+    photon_grid = [1e6, 1e7, 1e8, 1e9, 1e10]
+    gains      = [0.03, 0.05, 0.1, 0.2, 0.3, 0.5]
+    dithers    = [0.1, 0.3, 0.5, 0.8]
+    batch_size, n_batches = 6, 2
+
+    array = ArrayDesign(2, 'hex')
+    sim = BeamPerturbator(ssl=grid_ssl * 1e-4, targ_pos=[0, 0, dist], array_des=array,
+                          r500=r500_grid[0], Ideal=False, grid_length=grid_N)
+    sim.input_e_field_base()
+    gen = GPUDataGenerator(sim, seed=seed)
+    gen.set_wind(wind_dir, seed=seed)
+    laser_count = gen.L
+    outer = np.delete(np.arange(laser_count), gen.center_idx)
+    delay_iter = int(round((t_rt + lat_us * 1e-6) * f_iter))
+
+    # one sequence length for every condition, limited by the fastest wind
+    T_lim = []
+    for r500 in r500_grid:
+        gen.set_r500(r500)
+        gen.set_wind(gen.wind_angle, wind_scale=max(speed_grid))
+        T_lim.append(gen.max_time_s())
+    T = 0.9 * min(T_lim) if T_ms <= 0 else T_ms * 1e-3
+    if T > min(T_lim):
+        raise ValueError(f"{T * 1e3:.0f} ms exceeds the shortest repeat limit {min(T_lim) * 1e3:.0f} ms")
+    dtc = dtc_ms * 1e-3
+    t_steps = int(round(T / dtc)) + 1
+    t_coarse = np.arange(t_steps) * dtc
+
+    # photon reference: perfectly phased array, no turbulence
+    _, M_vac = gen.far_fields(tf.zeros([1, gen.S, gen.N, gen.N], tf.float32))
+    M_vac = M_vac.numpy().astype(np.complex128)[0]
+    _, J_ref, _ = optimal_phases_from_M(0.5 * (M_vac + M_vac.conj().T), 100, gen.center_idx)
+
+    # same turbulence for every condition: draw once, rescale per r500
+    gen.set_r500(r500_grid[0])
+    base_scale = gen.r0_scale
+    base = [gen.draw_screen_coeffs(batch_size) for _ in range(n_batches)]
+
+    rng = np.random.default_rng(seed + 7)
+    out_dir = Path('outputs/analysis/headroom')
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for r500, s in itertools.product(r500_grid, speed_grid):
+        gen.set_r500(r500)
+        tau0 = gen.set_wind(gen.wind_angle, wind_scale=s)
+        wind = gen.wind.astype(np.float32)
+        shift_at = lambda t: tf.constant((wind * t).astype(np.float32))
+        for bi, (hi0, lo0) in enumerate(base):
+            hi_c, lo_c = gen.rescale_coeffs(hi0, lo0, base_scale, gen.r0_scale)
+            M_c = np.zeros((t_steps, batch_size, laser_count, laser_count), np.complex128)
+            Popt_c = np.zeros((t_steps, batch_size))
+            for k in range(t_steps):
+                _, M = gen.far_fields(gen.screens_from_coeffs(hi_c, lo_c, shift_at(t_coarse[k])))
+                Mk = M.numpy().astype(np.complex128)
+                M_c[k] = 0.5 * (Mk + np.conj(np.transpose(Mk, (0, 2, 1))))
+                for b in range(batch_size):
+                    _, Popt_c[k, b], _ = optimal_phases_from_M(M_c[k, b], 100, gen.center_idx)
+                print(f"  r500 {r500} speed x{s} batch {bi + 1}/{n_batches}: step {k + 1}/{t_steps}",
+                      end='\r', flush=True)
+            np.savez(out_dir / f'trace_seed{seed}_r{r500}_s{s}_b{bi}.npz',
+                     t=t_coarse, M=M_c, P_opt=Popt_c, tau0=tau0)
+            trace = {'t': t_coarse, 'M': M_c, 'P_opt': Popt_c, 'outer': outer,
+                     'v': np.zeros((t_steps, batch_size, laser_count), np.complex128)}  # unused in beacon mode
+            for phi in photon_grid:
+                cfg = {'mode': mode, 'gains': gains, 'dithers': dithers, 'f_iter': f_iter,
+                        'delay_iter': delay_iter, 't_rt': t_rt, 'f_act': f_act, 'act_range': act_range,
+                        'sigma_cal': sigma_cal, 'sigma_psi': sigma_psi, 'f_psi': f_psi,
+                        'phi_rate': phi, 'sigma_det': sigma_det, 'J_ref': J_ref, 't_burn': t_burn,
+                        'common_path': True, 'psi_common': True, 'norm': 'ema'}
+                res = simulate_spgd(trace, cfg, rng)
+                for g_i in range(len(res['gains'])):
+                    for b in range(batch_size):
+                        rows.append({'r500': r500, 'wind_scale': s, 'tau0_ms': tau0 * 1e3, 'phi': phi,
+                                     'gain': res['gains'][g_i], 'dither': res['dithers'][g_i],
+                                     'seq': bi * batch_size + b, 'steady': res['steady_spgd'][g_i, b]})
+    df = pd.DataFrame(rows)
+    df.to_csv(out_dir / f'headroom_seed{seed}.csv', index=False)
+    cond, setting = ['r500', 'wind_scale', 'phi'], ['gain', 'dither']
+    m = df.groupby(cond + setting)['steady'].mean().reset_index()      # mean over sequences
+
+    glob = m.groupby(setting)['steady'].mean()                        # each setting, averaged over all conditions
+    g_fix = glob.idxmax()
+    best = m.loc[m.groupby(cond)['steady'].idxmax()].set_index(cond)  # best setting per condition
+    fixed = m[(m.gain == g_fix[0]) & (m.dither == g_fix[1])].set_index(cond)['steady']
+    gap = best['steady'] - fixed
+
+    print(f"\nbest single setting: gain {g_fix[0]:g}, dither {g_fix[1]:g} -> {glob.max():.3f}")
+    print(f"best setting per condition: {best['steady'].mean():.3f}   headroom: {gap.mean():.3f}")
+    print("headroom by photon rate:\n", gap.groupby(level='phi').mean())
+    print("headroom by r500:\n", gap.groupby(level='r500').mean())
+    edge = (best['gain'].isin([min(gains), max(gains)]) |
+            best['dither'].isin([min(dithers), max(dithers)]))
+    print(f"conditions whose best setting is on the edge of the grid: {int(edge.sum())} of {len(best)}")
+    print(Timer.elapsed())
