@@ -1197,6 +1197,7 @@ if choice == "headroom":
     grid_N = 1024
     grid_ssl = 20 # in 0.1mm
     wind_dir = 'walk'
+    common_path = True
     dist, mode, f_iter, t_rt = 384000000, 'beacon', 100e3, 0.0
     seed = int(input("Random seed (use one never used for training data)?\n"))
     T_ms = float(input("Sequence length in ms (blank = 90% of the screen period):\n") or 0)
@@ -1247,13 +1248,23 @@ if choice == "headroom":
     M_vac = M_vac.numpy().astype(np.complex128)[0]
     _, J_ref, _ = optimal_phases_from_M(0.5 * (M_vac + M_vac.conj().T), 100, gen.center_idx)
 
+    run_cfg = {'seed': seed, 'grid_N': grid_N, 'grid_ssl': grid_ssl, 'wind_dir': wind_dir,
+           'wind_angle': gen.wind_angle.tolist(), 'T': float(T), 'dtc': dtc,
+           'r500_grid': r500_grid, 'speed_grid': speed_grid,
+           'batch_size': batch_size, 'n_batches': n_batches, 'J_ref': float(J_ref)}
+    cfg_path = out_dir / 'trace_config.json'
+    if cfg_path.exists() and json.loads(cfg_path.read_text()) != run_cfg:
+        raise ValueError(f"{out_dir} holds traces made with different settings; "
+                        "use a new seed or move the old folder")
+    cfg_path.write_text(json.dumps(run_cfg, indent=2))
+
     # same turbulence for every condition: draw once, rescale per r500
     gen.set_r500(r500_grid[0])
     base_scale = gen.r0_scale
     base = [gen.draw_screen_coeffs(batch_size) for _ in range(n_batches)]
 
     rng = np.random.default_rng(seed + 7)
-    out_dir = Path('outputs/analysis/headroom')
+    out_dir = Path(f'outputs/analysis/headroom/seed{seed}')
     out_dir.mkdir(parents=True, exist_ok=True)
     rows = []
     for r500, s in itertools.product(r500_grid, speed_grid):
@@ -1262,19 +1273,24 @@ if choice == "headroom":
         wind = gen.wind.astype(np.float32)
         shift_at = lambda t: tf.constant((wind * t).astype(np.float32))
         for bi, (hi0, lo0) in enumerate(base):
-            hi_c, lo_c = gen.rescale_coeffs(hi0, lo0, base_scale, gen.r0_scale)
-            M_c = np.zeros((t_steps, batch_size, laser_count, laser_count), np.complex128)
-            Popt_c = np.zeros((t_steps, batch_size))
-            for k in range(t_steps):
-                _, M = gen.far_fields(gen.screens_from_coeffs(hi_c, lo_c, shift_at(t_coarse[k])))
-                Mk = M.numpy().astype(np.complex128)
-                M_c[k] = 0.5 * (Mk + np.conj(np.transpose(Mk, (0, 2, 1))))
-                for b in range(batch_size):
-                    _, Popt_c[k, b], _ = optimal_phases_from_M(M_c[k, b], 100, gen.center_idx)
-                print(f"  r500 {r500} speed x{s} batch {bi + 1}/{n_batches}: step {k + 1}/{t_steps}",
-                      end='\r', flush=True)
-            np.savez(out_dir / f'trace_seed{seed}_r{r500}_s{s}_b{bi}.npz',
-                     t=t_coarse, M=M_c, P_opt=Popt_c, tau0=tau0)
+            path = out_dir / f'trace_seed{seed}_r{r500}_s{s}_b{bi}.npz'
+            if path.exists():
+                d = np.load(path)
+                M_c, Popt_c = d['M'], d['P_opt']
+            else:
+                hi_c, lo_c = gen.rescale_coeffs(hi0, lo0, base_scale, gen.r0_scale)
+                M_c = np.zeros((t_steps, batch_size, laser_count, laser_count), np.complex128)
+                Popt_c = np.zeros((t_steps, batch_size))
+                for k in range(t_steps):
+                    _, M = gen.far_fields(gen.screens_from_coeffs(hi_c, lo_c, shift_at(t_coarse[k])))
+                    Mk = M.numpy().astype(np.complex128)
+                    M_c[k] = 0.5 * (Mk + np.conj(np.transpose(Mk, (0, 2, 1))))
+                    for b in range(batch_size):
+                        _, Popt_c[k, b], _ = optimal_phases_from_M(M_c[k, b], 100, gen.center_idx)
+                    print(f"  r500 {r500} speed x{s} batch {bi + 1}/{n_batches}: step {k + 1}/{t_steps}",
+                        end='\r', flush=True)
+                np.savez(path, t=t_coarse, M=M_c, P_opt=Popt_c, tau0=tau0,
+                        r500=r500, speed_scale=s, batch=bi)
             trace = {'t': t_coarse, 'M': M_c, 'P_opt': Popt_c, 'outer': outer,
                      'v': np.zeros((t_steps, batch_size, laser_count), np.complex128)}  # unused in beacon mode
             for phi in photon_grid:
@@ -1282,7 +1298,7 @@ if choice == "headroom":
                         'delay_iter': delay_iter, 't_rt': t_rt, 'f_act': f_act, 'act_range': act_range,
                         'sigma_cal': sigma_cal, 'sigma_psi': sigma_psi, 'f_psi': f_psi,
                         'phi_rate': phi, 'sigma_det': sigma_det, 'J_ref': J_ref, 't_burn': t_burn,
-                        'common_path': True, 'psi_common': True, 'norm': 'ema'}
+                        'common_path': common_path, 'psi_common': True, 'norm': 'ema'}
                 res = simulate_spgd(trace, cfg, rng)
                 for g_i in range(len(res['gains'])):
                     for b in range(batch_size):
@@ -1290,7 +1306,9 @@ if choice == "headroom":
                                      'gain': res['gains'][g_i], 'dither': res['dithers'][g_i],
                                      'seq': bi * batch_size + b, 'steady': res['steady_spgd'][g_i, b]})
     df = pd.DataFrame(rows)
-    df.to_csv(out_dir / f'headroom_seed{seed}.csv', index=False)
+    tag = (f"cp{int(common_path)}_fact{f_act:g}_R{act_range:g}"
+       f"_det{sigma_det:g}_psi{sigma_psi:g}")
+    df.to_csv(out_dir / f'headroom_{tag}.csv', index=False)
     cond, setting = ['r500', 'wind_scale', 'phi'], ['gain', 'dither']
     m = df.groupby(cond + setting)['steady'].mean().reset_index()      # mean over sequences
 
