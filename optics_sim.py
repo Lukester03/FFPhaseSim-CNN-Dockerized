@@ -4,7 +4,6 @@ import math
 import numpy as np
 import tensorflow as tf
 from scipy import optimize
-import soapy
 
 class ArrayDesign:
     def __init__(self, side: int, shape: str):
@@ -103,7 +102,7 @@ class TurbulenceModeler:
         self.pixel_scale = screen_physical_size / grid_size
         self.grnd_speed = grnd_speed
         self.v_rms = self.rms_velocity(0.0, 20.0)
-        self.b_val = self.set_r500(r500)
+        self.set_r500(r500)
 
     def set_r500(self, r500, gen_height=20000):
         self.v_rms = self.rms_velocity(0.0, gen_height / 1000)
@@ -135,6 +134,7 @@ class TurbulenceModeler:
         return self.hv_fried_param(h1, h2, self.wavelen, self.b_val)
 
     def phase_screen_gen(self, height1, height2):
+        import soapy
         r0 = self.layer_r0(height1, height2)
         phase_screens = soapy.atmosphere.makePhaseScreens(
             nScrns=1,
@@ -208,10 +208,12 @@ class BeamPerturbator:
                                                 screen_physical_size=self.grid_length * self.spatial_samp_length,
                                                 r500 = r500)
             self.n_screens = self.turb_model.n_screens
-            self.generate_turbulence()
+            # The GPU generator draws its own screens, so the 16 CPU (soapy) screens are no
+            # longer built here. Call generate_turbulence() yourself if you need them.
             self.generate_transfer()
-        
+
     def generate_turbulence(self):
+        """CPU (soapy) phase screens in self.phase_screens. Not needed by GPUDataGenerator."""
         self.turb_model.all_screen_gen()
         self.phase_screens = self.turb_model.phase_catalog.copy()
 
@@ -330,7 +332,13 @@ class GPUDataGenerator:
             U.append(np.exp(1j * 2 * np.pi * f3[:, None] * coords[None, :]))   # [3, N]
         self.amp_lo = tf.constant(np.stack(amp_lo).astype(np.float32))        # [3,3,3]
         self.U = tf.constant(np.stack(U).astype(np.complex64))                 # [3,3,N]
- 
+        # Frequency Grids
+        self.FXg = tf.constant(FX.astype(np.float32))
+        self.FYg = tf.constant(FY.astype(np.float32))
+        self.F3 = tf.constant(np.stack([np.arange(-1, 2) / (3 ** p * D) for p in range(1, 4)]
+                                       ).astype(np.float32))  # [3 levels, 3]
+        self.screen_period = D
+
         # ---- fresnel_czt as matmuls ----
         x1 = (np.arange(N) - N / 2) * ssl
         X1, Y1 = np.meshgrid(x1, x1)
@@ -380,7 +388,7 @@ class GPUDataGenerator:
         self.sim.r500 = r500
         self._set_layer_r0()
         if hasattr(self, 'wind_angle'):         # wind speeds depend on B, so recompute them
-            return self.set_wind(self.wind_angle)
+            return self.set_wind(self.wind_angle, wind_scale=self.wind_scale)   # keeps directions and scale
         return None
  
     @tf.function
@@ -429,9 +437,12 @@ class GPUDataGenerator:
     def set_wind(self, directions='aligned', seed=0, max_step = np.pi/8, wind_scale = 1.0):
         """Wind velocity per layer, [S, 2] m/s as (vx, vy).
         directions: 'aligned' = every layer blows along +x; 'random' = an
-        independent uniform azimuth per layer; or an array of S angles (rad).
+        independent uniform azimuth per layer; 'walk' = each layer turns by up to
+        +/- max_step from the one below; or an array of S angles (rad).
+        wind_scale multiplies every layer's speed (shorter tau0 for values > 1).
         Returns tau0 from 6.88 sum_n (v_n tau / r0_n)^(5/3) = 1."""
         speed = slab_wind_speeds(self.sim, self.S) * wind_scale
+        self.wind_scale = wind_scale
         if isinstance(directions, str) and directions == 'aligned':
             ang = np.zeros(self.S)
         elif isinstance(directions, str) and directions == 'random':
@@ -445,17 +456,8 @@ class GPUDataGenerator:
             ang = np.asarray(directions, dtype=np.float64)
         self.wind_speed, self.wind_angle = speed, ang
         self.wind = np.stack([speed * np.cos(ang), speed * np.sin(ang)], axis=1)
-        dz = min(self.sim.target_position[2], self.sim.atmo_height) / len(self.sim.phase_screens)
-        self.layer_heights = (np.arange(self.S) + 1) * dz   # screen n sits after n+1 propagation steps
-        N, delta = self.N, self.sim.turb_model.pixel_scale
-        fx = np.arange(-N / 2, N / 2) / (N * delta)
-        FX, FY = np.meshgrid(fx, fx)                         # FX varies along columns (x)
-        self.FXg = tf.constant(FX.astype(np.float32))
-        self.FYg = tf.constant(FY.astype(np.float32))
-        D = N * delta
-        self.F3 = tf.constant(np.stack([np.arange(-1, 2) / (3 ** p * D) for p in range(1, 4)]
-                                       ).astype(np.float32))  # [3 levels, 3]
-        self.screen_period = D
+        dz = min(self.sim.target_position[2], self.sim.atmo_height) / self.sim.n_screens
+        self.layer_heights = (np.arange(self.S) + 1) * dz
         return (6.88 * np.sum((speed / self.r0) ** (5 / 3))) ** (-3 / 5)
  
     def max_time_s(self):
@@ -582,6 +584,9 @@ def simulate_spgd(trace, cfg, rng):
     n_half = int(T / t_meas)
     alpha = 1.0 if np.isinf(cfg['f_act']) else 1 - np.exp(-2 * np.pi * cfg['f_act'] * t_meas)
     R = cfg['act_range']
+    if np.isfinite(R) and R < np.pi:
+        raise ValueError(f"act_range must be at least pi rad (got {R:.2f}): "
+                         "a window narrower than 2 pi can't hold every phase")
     tau_psi = 1 / (2 * np.pi * cfg['f_psi']) if cfg['f_psi'] > 0 else np.inf
     eps_rx = 1 + cfg['sigma_cal'] * rng.standard_normal((B, L))
     eps_tx = 1 + cfg['sigma_cal'] * rng.standard_normal((B, L))
@@ -613,6 +618,8 @@ def simulate_spgd(trace, cfg, rng):
     J_floor = max(1.0, cfg['sigma_det'] ** 2) # photons; keeps the denominator above the noise
     g_clip = cfg.get('g_clip', np.inf)        # optional hard limit on |g|
     J_avg = None
+    n_resets = np.zeros((G, B))                         # 2 pi resets, summed over channels
+    u_max = np.zeros((G, B))                            # largest |u| reached
     ratio_spgd = np.zeros((G, n_half))
     ratio_nn = np.zeros(n_half)
     ratio_zero = np.zeros(n_half)
@@ -668,7 +675,10 @@ def simulate_spgd(trace, cfg, rng):
                 g = np.clip(g, -g_clip, g_clip)
                 u = u + gam * g[..., None] * s_old
                 if np.isfinite(R):                                      # actuator stroke reset by 2 pi
+                    wrapped = (u > R) | (u < -R)
                     u = np.where(u > R, u - 2 * np.pi, np.where(u < -R, u + 2 * np.pi, u))
+                    n_resets += wrapped.sum(axis=-1)
+                u_max = np.maximum(u_max, np.abs(u).max(axis=-1))
                 hist[m] = None
  
         # ---- what the transmit actually delivers ----
@@ -689,7 +699,9 @@ def simulate_spgd(trace, cfg, rng):
     return {'t': np.arange(n_half) * t_meas, 'gains': gains, 'dithers': dithers,
             'ratio_spgd': ratio_spgd, 'ratio_nn': ratio_nn if nn is not None else None,
             'ratio_zero': ratio_zero, 'steady_spgd': steady_spgd / n_steady,
-            'steady_nn': steady_nn / n_steady if nn is not None else None}
+            'steady_nn': steady_nn / n_steady if nn is not None else None,
+            'reset_rate': n_resets / (n_half * t_meas * (L - 1)),   # resets per channel per second, [G, B]
+            'u_max': u_max}                                          # largest |u| per setting and sequence
 
 def setup_tf(seed=42):
     for g in tf.config.list_physical_devices('GPU'):

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import os
 import warnings
 import csv
@@ -41,23 +40,36 @@ class timer_class:
         self.start_time = time.monotonic()
 
 Timer = timer_class()
- 
-def preprocess_images(imgs, norm_scale):
-    """Same transform as make_dataset's preprocess. imgs [n, N, N] (one image) or
-    [n, N, N, C] (zero-phase + diversity); norm_scale has one value per channel."""
-    imgs = np.asarray(imgs, dtype=np.float32)
-    if imgs.ndim == 3:
-        imgs = imgs[..., None]
-    ns = np.atleast_1d(np.asarray(norm_scale, dtype=np.float32))
-    return np.log1p(np.clip(imgs, 0.0, ns) / ns * 1000.0)
+
+def headroom_report(d, gains, dithers):
+    """Best single SPGD setting vs the best setting per condition, for one scenario.
+    Settings are chosen on even-numbered sequences and scored on odd-numbered ones,
+    so sequence-to-sequence noise can't inflate the headroom (the winner's curse)."""
+    cond, setting = ['r500', 'wind_scale', 'phi'], ['gain', 'dither']
+    pick  = d[d.seq % 2 == 0].groupby(cond + setting)['steady'].mean().reset_index()
+    score = d[d.seq % 2 == 1].groupby(cond + setting)['steady'].mean()
+    g_fix = pick.groupby(setting)['steady'].mean().idxmax()            # best single setting
+    best = pick.loc[pick.groupby(cond)['steady'].idxmax()]             # best setting per condition
+    best_score = score.loc[[tuple(r) for r in best[cond + setting].to_numpy()]].droplevel(setting)
+    fixed_score = score.xs(g_fix, level=setting)
+    gap = best_score - fixed_score
+    print(f"  best single setting: gain {g_fix[0]:g}, dither {g_fix[1]:g} -> {fixed_score.mean():.3f}")
+    print(f"  best per condition: {best_score.mean():.3f}   headroom: {gap.mean():.4f}")
+    print("  headroom by photon rate:", gap.groupby(level='phi').mean().round(4).to_dict())
+    print("  headroom by r500:", gap.groupby(level='r500').mean().round(4).to_dict())
+    print("  headroom by wind scale:", gap.groupby(level='wind_scale').mean().round(4).to_dict())
+    edge = (best['gain'].isin([min(gains), max(gains)]) |
+            best['dither'].isin([min(dithers), max(dithers)]))
+    print(f"  best setting on the grid edge in {int(edge.sum())} of {len(best)} conditions")
+    return gap
 
 ###  Code Beginning
 if __name__ == "__main__":
     print(f"Time to import: {Timer.elapsed()}")
     choice = input("""What test are you running?
-    -h5     -train data gpu     -training 
-    -twin_check   -val_outliers -time_eval
-    -nn_bucket_eval     -ckpt_check -photon_budget -spgd_eval\n""")
+    -h5     -train data gpu     -training
+    -val_outliers   -time_eval  -nn_bucket_eval
+    -ckpt_check     -photon_budget  -spgd_eval  -headroom\n""")
 
 #looking at testing data
 if choice == "h5":
@@ -312,11 +324,15 @@ if choice == "train data gpu":
     r500 = 0.05
     out_path = 'data/divtrainingdata.h5'
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    cat_path = Path(out_path).with_suffix('.catalog.csv')
+    if cat_path.exists() and 'r500' not in pd.read_csv(cat_path, nrows=0).columns:
+        raise ValueError(f"{out_path} was made before the r500 change (its catalog has no r500 "
+                         "column); new rows would be mislabelled. Write r500 data to a new file.")
     array = ArrayDesign(2, 'hex')
     dist = 384000000
     target = [0, 0, dist]
     sim = BeamPerturbator(ssl=grid_ssl * 1e-4, targ_pos=target, array_des=array,
-                          Ideal=False, grid_length=grid_data_size)
+                          r500=r500, Ideal=False, grid_length=grid_data_size)
     sim.input_e_field_base()
     gen = GPUDataGenerator(sim, seed=seed)
     writer = DatasetStore(out_path, image_shape=(grid_data_size, grid_data_size),
@@ -977,7 +993,7 @@ if choice == "spgd_eval":
     grid_N = int(input("Grid size used for the training data? (1024)\n") or 1024)
     grid_ssl = int(input("Sampling used for the training data (0.1mm)? (20)\n") or 20)
     r500 = float(input("r500 used for the training data? (0.05m)\n") or 0.05)
-    wind_dir = input("Wind directions: aligned / random? (aligned)\n").strip() or 'aligned'
+    wind_dir = input("Wind directions: aligned / random / walk? (aligned)\n").strip() or 'aligned'
     n_seq = int(input("How many independent sequences? (32)\n") or 32)
     batch = int(input("Sequences per GPU batch? (4)\n") or 4)
     seed = int(input("Random seed (use one never used for training data)?\n"))
@@ -1009,6 +1025,9 @@ if choice == "spgd_eval":
     f_psi = float(input("Transmit-channel phase noise bandwidth in Hz? (1000)\n") or 1000)
     sigma_cal = float(input("Per-channel phase calibration error, rms fraction (e.g. 0.02)? (0)\n") or 0)
     t_burn = float(input("Start of the steady-state average in ms? (5)\n") or 5) * 1e-3
+    common_path = (input("Same modulators for beacon and transmit (dither reaches the beam)? y/N\n")
+                   .strip().lower() == 'y')
+    norm = input("Gradient normalization: instant / ema? (instant)\n").strip() or 'instant'
     run_label = input("Run label for the network comparison (blank = skip):\n").strip()
     if run_label:
         t_frame = float(input("Camera frame period in ms? (0.2)\n") or 0.2) * 1e-3
@@ -1122,7 +1141,8 @@ if choice == "spgd_eval":
         cfg = {'mode': mode, 'gains': gains, 'dithers': dithers, 'f_iter': f_iter,
                'delay_iter': delay_iter, 't_rt': t_rt, 'f_act': f_act, 'act_range': act_range,
                'sigma_cal': sigma_cal, 'sigma_psi': sigma_psi, 'f_psi': f_psi,
-               'phi_rate': phi_rate, 'sigma_det': sigma_det, 'J_ref': J_ref, 't_burn': t_burn}
+               'phi_rate': phi_rate, 'sigma_det': sigma_det, 'J_ref': J_ref, 't_burn': t_burn,
+               'common_path': common_path, 'psi_common': common_path, 'norm': norm}
         res = simulate_spgd(trace, cfg, rng)
         if sums is None:
             sums = {key: np.zeros_like(res[key]) for key in ('ratio_spgd', 'ratio_zero')}
@@ -1142,9 +1162,11 @@ if choice == "spgd_eval":
     steady_s = np.concatenate(steady_s, axis=1)                     # [G, n_seq]
     win = lambda c, a, b: c[..., (t_f >= a) & (t_f < b)].mean(-1)
     bucket_frac = Popt_c[0].mean() / P_window.mean()
+    t_frame_ref = t_frame if use_nn else 2e-4       # t_frame only exists when a network is compared
     print(f"\nphoton scale: {phi_rate:.3g} photons/s at the SPGD detector when corrected = "
           f"{phi_rate * 0.5 / f_iter:.3g} per measurement; the same beacon gives "
-          f"{phi_rate / bucket_frac * t_frame:.3g} photons per 0.2 ms camera frame (photon_budget units)")
+          f"{phi_rate / bucket_frac * t_frame_ref:.3g} photons per {t_frame_ref * 1e3:g} ms camera frame "
+          f"(photon_budget units)")
     print(f"bucket power / optimum, mean over {n_seq} sequences "
           f"(steady state = t >= {t_burn * 1e3:.1f} ms, ± = sequence-to-sequence std error):")
     print(f"  {'gain':>6s} {'dither':>7s} {'0-1 ms':>8s} {'1-5 ms':>8s} {'steady':>8s}")
@@ -1169,7 +1191,8 @@ if choice == "spgd_eval":
  
     out_dir = Path('outputs/analysis/spgd_eval')
     out_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"seed{seed}_{mode}_{f_iter / 1e3:.0f}kHz" + (f"_{run_label}" if use_nn else "")
+    tag = (f"seed{seed}_{mode}_{f_iter / 1e3:.0f}kHz" + ("_cp" if common_path else "")
+           + (f"_{norm}" if norm != 'instant' else "") + (f"_{run_label}" if use_nn else ""))
     pd.DataFrame(rows).to_csv(out_dir / f'spgd_settings_{tag}.csv', index=False)
     stride = max(1, len(t_f) // 4000)
     ts = {'t_ms': t_f[::stride] * 1e3, 'spgd_best': curves['ratio_spgd'][best][::stride],
@@ -1194,32 +1217,43 @@ if choice == "spgd_eval":
     print(f"tables and plot: {out_dir}/spgd_*_{tag}.*")
 
 if choice == "headroom":
-    grid_N = 1024
-    grid_ssl = 20 # in 0.1mm
-    wind_dir = 'walk'
-    common_path = True
-    dist, mode, f_iter, t_rt = 384000000, 'beacon', 100e3, 0.0
     seed = int(input("Random seed (use one never used for training data)?\n"))
-    T_ms = float(input("Sequence length in ms (blank = 90% of the screen period):\n") or 0)
+    T_ms = float(input("Sequence length in ms (blank = 90% of the shortest screen period):\n") or 0)
     dtc_ms = float(input("Propagation (coarse) time step in ms? (0.1)\n") or 0.1)
-    sigma_det = float(input("SPGD detector noise per sample in photoelectrons? (0)\n") or 0)
-    f_act_in = input("Actuator bandwidth in kHz (blank = ideal):\n").strip()
-    f_act = float(f_act_in) * 1e3 if f_act_in else np.inf
-    rng_in = input("Actuator range in rad before a 2 pi reset (blank = unlimited):\n").strip()
-    act_range = float(rng_in) if rng_in else np.inf
-    sigma_psi = float(input("Transmit-channel phase noise rms in rad? (0)\n") or 0)
-    f_psi = float(input("Transmit-channel phase noise bandwidth in Hz? (1000)\n") or 1000)
-    sigma_cal = float(input("Per-channel phase calibration error, rms fraction (e.g. 0.02)? (0)\n") or 0)
     t_burn = float(input("Start of the steady-state average in ms? (5)\n") or 5) * 1e-3
-    lat_us = float(input("Detector + electronics latency per measurement in us? (0)\n") or 0)
+    sweep = (input("Name for this sweep's results (blank = timestamp):\n").strip()
+             or datetime.now().strftime('%Y%m%d_%H%M%S'))
 
-    r500_grid = [0.05, 0.1, 0.15, 0.2, 0.25]
-    speed_grid = [0.5, 1.0, 2.0]
-    photon_grid = [1e6, 1e7, 1e8, 1e9, 1e10]
-    gains      = [0.03, 0.05, 0.1, 0.2, 0.3, 0.5]
-    dithers    = [0.1, 0.3, 0.5, 0.8]
+    # ---- 1. fixed settings and grids ----
+    # Changing anything that shapes the traces (grids, wind, T, dtc, batches) needs a new seed
+    # or folder: the trace_config.json check below stops runs from mixing.
+    grid_N, grid_ssl, wind_dir = 1024, 20, 'walk'
+    dist, f_iter = 384000000, 100e3
+    r500_grid   = [0.05, 0.1, 0.15, 0.2, 0.25]
+    speed_grid  = [0.5, 1.0, 2.0]                # wind_scale: multiplies every layer's speed
+    photon_grid = [1e6, 1e7, 1e8, 1e9, 1e10]     # photons/s: perfectly phased array, no turbulence
     batch_size, n_batches = 6, 2
 
+    # These only affect the SPGD runs, so they can change freely; saved traces are reused.
+    gains   = [0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0]
+    dithers = [0.03, 0.05, 0.1, 0.2, 0.3, 0.5]
+
+    # ---- 2. hardware scenarios: each one runs on every trace ----
+    # Each entry overrides base_hw. The values are placeholders: set them from your hardware.
+    base_hw = {'mode': 'beacon', 'f_iter': f_iter, 'delay_iter': 0, 't_rt': 0.0,
+               'f_act': np.inf, 'act_range': np.inf, 'sigma_cal': 0.0,
+               'sigma_psi': 0.0, 'f_psi': 1000.0, 'sigma_det': 0.0,
+               'common_path': True, 'psi_common': True, 'norm': 'ema', 't_burn': t_burn}
+    scenarios = {
+        'ideal':         {},
+        'range_2pi':     {'act_range': 2 * np.pi},
+        'piezo':         {'f_act': 10e3, 'act_range': 4 * np.pi},
+        'latency_1':     {'delay_iter': 1},
+        'chan_noise_1k': {'sigma_psi': 1.0, 'f_psi': 1e3},
+        'detector_1e':   {'sigma_det': 1.0},
+    }
+
+    # ---- 3. generator, sequence length, photon reference ----
     array = ArrayDesign(2, 'hex')
     sim = BeamPerturbator(ssl=grid_ssl * 1e-4, targ_pos=[0, 0, dist], array_des=array,
                           r500=r500_grid[0], Ideal=False, grid_length=grid_N)
@@ -1228,10 +1262,8 @@ if choice == "headroom":
     gen.set_wind(wind_dir, seed=seed)
     laser_count = gen.L
     outer = np.delete(np.arange(laser_count), gen.center_idx)
-    delay_iter = int(round((t_rt + lat_us * 1e-6) * f_iter))
 
-    # one sequence length for every condition, limited by the fastest wind
-    T_lim = []
+    T_lim = []                                   # the fastest wind sets the repeat limit
     for r500 in r500_grid:
         gen.set_r500(r500)
         gen.set_wind(gen.wind_angle, wind_scale=max(speed_grid))
@@ -1243,31 +1275,38 @@ if choice == "headroom":
     t_steps = int(round(T / dtc)) + 1
     t_coarse = np.arange(t_steps) * dtc
 
-    # photon reference: perfectly phased array, no turbulence
     _, M_vac = gen.far_fields(tf.zeros([1, gen.S, gen.N, gen.N], tf.float32))
     M_vac = M_vac.numpy().astype(np.complex128)[0]
     _, J_ref, _ = optimal_phases_from_M(0.5 * (M_vac + M_vac.conj().T), 100, gen.center_idx)
 
+    # ---- 4. output folder and settings check ----
+    out_dir = Path(f'outputs/analysis/headroom/seed{seed}')
+    out_dir.mkdir(parents=True, exist_ok=True)
     run_cfg = {'seed': seed, 'grid_N': grid_N, 'grid_ssl': grid_ssl, 'wind_dir': wind_dir,
-           'wind_angle': gen.wind_angle.tolist(), 'T': float(T), 'dtc': dtc,
-           'r500_grid': r500_grid, 'speed_grid': speed_grid,
-           'batch_size': batch_size, 'n_batches': n_batches, 'J_ref': float(J_ref)}
+               'wind_angle': gen.wind_angle.tolist(), 'T': float(T), 'dtc': dtc,
+               'r500_grid': r500_grid, 'speed_grid': speed_grid,
+               'batch_size': batch_size, 'n_batches': n_batches}
     cfg_path = out_dir / 'trace_config.json'
-    if cfg_path.exists() and json.loads(cfg_path.read_text()) != run_cfg:
-        raise ValueError(f"{out_dir} holds traces made with different settings; "
-                        "use a new seed or move the old folder")
-    cfg_path.write_text(json.dumps(run_cfg, indent=2))
+    if cfg_path.exists():
+        old = json.loads(cfg_path.read_text())
+        old.pop('J_ref', None)
+        if old != run_cfg:
+            raise ValueError(f"{out_dir} holds traces made with different settings; "
+                             "use a new seed or move the old folder")
+    cfg_path.write_text(json.dumps({**run_cfg, 'J_ref': float(J_ref)}, indent=2))
+    print(f"traces: {out_dir} | {t_steps} steps of {dtc * 1e3:g} ms ({T * 1e3:.1f} ms) | "
+          f"{len(scenarios)} scenarios x {len(photon_grid)} photon rates x "
+          f"{len(gains) * len(dithers)} gain/dither settings per trace")
 
-    # same turbulence for every condition: draw once, rescale per r500
+    # ---- 5. same turbulence for every condition: draw once, rescale per r500 ----
     gen.set_r500(r500_grid[0])
     base_scale = gen.r0_scale
     base = [gen.draw_screen_coeffs(batch_size) for _ in range(n_batches)]
 
-    rng = np.random.default_rng(seed + 7)
-    out_dir = Path(f'outputs/analysis/headroom/seed{seed}')
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # ---- 6. traces (loaded if already saved), then every scenario and photon rate ----
     rows = []
-    for r500, s in itertools.product(r500_grid, speed_grid):
+    t0 = Timer.elapsed()
+    for (ri, r500), (si, s) in itertools.product(enumerate(r500_grid), enumerate(speed_grid)):
         gen.set_r500(r500)
         tau0 = gen.set_wind(gen.wind_angle, wind_scale=s)
         wind = gen.wind.astype(np.float32)
@@ -1275,8 +1314,8 @@ if choice == "headroom":
         for bi, (hi0, lo0) in enumerate(base):
             path = out_dir / f'trace_seed{seed}_r{r500}_s{s}_b{bi}.npz'
             if path.exists():
-                d = np.load(path)
-                M_c, Popt_c = d['M'], d['P_opt']
+                saved = np.load(path)
+                M_c, Popt_c = saved['M'], saved['P_opt']
             else:
                 hi_c, lo_c = gen.rescale_coeffs(hi0, lo0, base_scale, gen.r0_scale)
                 M_c = np.zeros((t_steps, batch_size, laser_count, laser_count), np.complex128)
@@ -1287,42 +1326,36 @@ if choice == "headroom":
                     M_c[k] = 0.5 * (Mk + np.conj(np.transpose(Mk, (0, 2, 1))))
                     for b in range(batch_size):
                         _, Popt_c[k, b], _ = optimal_phases_from_M(M_c[k, b], 100, gen.center_idx)
-                    print(f"  r500 {r500} speed x{s} batch {bi + 1}/{n_batches}: step {k + 1}/{t_steps}",
-                        end='\r', flush=True)
+                    print(f"  r500 {r500} wind x{s} batch {bi + 1}/{n_batches}: step {k + 1}/{t_steps}",
+                          end='\r', flush=True)
                 np.savez(path, t=t_coarse, M=M_c, P_opt=Popt_c, tau0=tau0,
-                        r500=r500, speed_scale=s, batch=bi)
+                         r500=r500, wind_scale=s, batch=bi)
             trace = {'t': t_coarse, 'M': M_c, 'P_opt': Popt_c, 'outer': outer,
                      'v': np.zeros((t_steps, batch_size, laser_count), np.complex128)}  # unused in beacon mode
-            for phi in photon_grid:
-                cfg = {'mode': mode, 'gains': gains, 'dithers': dithers, 'f_iter': f_iter,
-                        'delay_iter': delay_iter, 't_rt': t_rt, 'f_act': f_act, 'act_range': act_range,
-                        'sigma_cal': sigma_cal, 'sigma_psi': sigma_psi, 'f_psi': f_psi,
-                        'phi_rate': phi, 'sigma_det': sigma_det, 'J_ref': J_ref, 't_burn': t_burn,
-                        'common_path': common_path, 'psi_common': True, 'norm': 'ema'}
-                res = simulate_spgd(trace, cfg, rng)
-                for g_i in range(len(res['gains'])):
-                    for b in range(batch_size):
-                        rows.append({'r500': r500, 'wind_scale': s, 'tau0_ms': tau0 * 1e3, 'phi': phi,
-                                     'gain': res['gains'][g_i], 'dither': res['dithers'][g_i],
-                                     'seq': bi * batch_size + b, 'steady': res['steady_spgd'][g_i, b]})
+            for sc_name, sc in scenarios.items():
+                for pi_, phi in enumerate(photon_grid):
+                    cfg = {**base_hw, **sc, 'gains': gains, 'dithers': dithers,
+                           'phi_rate': phi, 'J_ref': J_ref}
+                    rng = np.random.default_rng([seed, ri, si, bi, pi_])     # reproducible per condition
+                    res = simulate_spgd(trace, cfg, rng)
+                    for g_i in range(len(res['gains'])):
+                        for b in range(batch_size):
+                            rows.append({'scenario': sc_name, 'r500': r500, 'wind_scale': s,
+                                         'tau0_ms': tau0 * 1e3, 'phi': phi,
+                                         'gain': res['gains'][g_i], 'dither': res['dithers'][g_i],
+                                         'seq': bi * batch_size + b,
+                                         'steady': res['steady_spgd'][g_i, b],
+                                         'reset_rate': res['reset_rate'][g_i, b],
+                                         'u_max': res['u_max'][g_i, b]})
+            print(f"\n  done: r500 {r500}, wind x{s}, batch {bi + 1}/{n_batches} "
+                  f"({(Timer.elapsed() - t0) / 60:.1f} min so far)", flush=True)
+
+    # ---- 7. results: one CSV per sweep, one report per scenario ----
     df = pd.DataFrame(rows)
-    tag = (f"cp{int(common_path)}_fact{f_act:g}_R{act_range:g}"
-       f"_det{sigma_det:g}_psi{sigma_psi:g}")
-    df.to_csv(out_dir / f'headroom_{tag}.csv', index=False)
-    cond, setting = ['r500', 'wind_scale', 'phi'], ['gain', 'dither']
-    m = df.groupby(cond + setting)['steady'].mean().reset_index()      # mean over sequences
-
-    glob = m.groupby(setting)['steady'].mean()                        # each setting, averaged over all conditions
-    g_fix = glob.idxmax()
-    best = m.loc[m.groupby(cond)['steady'].idxmax()].set_index(cond)  # best setting per condition
-    fixed = m[(m.gain == g_fix[0]) & (m.dither == g_fix[1])].set_index(cond)['steady']
-    gap = best['steady'] - fixed
-
-    print(f"\nbest single setting: gain {g_fix[0]:g}, dither {g_fix[1]:g} -> {glob.max():.3f}")
-    print(f"best setting per condition: {best['steady'].mean():.3f}   headroom: {gap.mean():.3f}")
-    print("headroom by photon rate:\n", gap.groupby(level='phi').mean())
-    print("headroom by r500:\n", gap.groupby(level='r500').mean())
-    edge = (best['gain'].isin([min(gains), max(gains)]) |
-            best['dither'].isin([min(dithers), max(dithers)]))
-    print(f"conditions whose best setting is on the edge of the grid: {int(edge.sum())} of {len(best)}")
-    print(Timer.elapsed())
+    df.to_csv(out_dir / f'headroom_{sweep}.csv', index=False)
+    print(f"\nresults: {out_dir / f'headroom_{sweep}.csv'}")
+    for sc_name, d in df.groupby('scenario', sort=False):
+        print(f"\n== {sc_name} ==")
+        headroom_report(d, gains, dithers)
+        print(f"  resets per channel per second (mean): {d['reset_rate'].mean():.1f}   "
+              f"largest |u|: {d['u_max'].max():.1f} rad")
