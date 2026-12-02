@@ -1228,7 +1228,7 @@ if choice == "headroom":
     # Changing anything that shapes the traces (grids, wind, T, dtc, batches) needs a new seed
     # or folder: the trace_config.json check below stops runs from mixing.
     grid_N, grid_ssl, wind_dir = 1024, 20, 'walk'
-    dist, f_iter = 384000000, 100e3
+    dist, f_iter = 384000000, 833e3
     r500_grid   = [0.05, 0.1, 0.15, 0.2, 0.25]
     speed_grid  = [0.5, 1.0, 2.0]                # wind_scale: multiplies every layer's speed
     photon_grid = [1e6, 1e7, 1e8, 1e9, 1e10]     # photons/s: perfectly phased array, no turbulence
@@ -1240,17 +1240,15 @@ if choice == "headroom":
 
     # ---- 2. hardware scenarios: each one runs on every trace ----
     # Each entry overrides base_hw. The values are placeholders: set them from your hardware.
-    base_hw = {'mode': 'beacon', 'f_iter': f_iter, 'delay_iter': 0, 't_rt': 0.0,
-               'f_act': np.inf, 'act_range': np.inf, 'sigma_cal': 0.0,
-               'sigma_psi': 0.0, 'f_psi': 1000.0, 'sigma_det': 0.0,
+    base_hw = {'mode': 'beacon', 'f_iter': f_iter, 'delay_iter': 0, 't_rt': 2.6,
+               'f_act': 10e3, 'act_range': 2 * np.pi, 'sigma_cal': 0.003,
+               'sigma_psi': 0.0, 'f_psi': 1000.0, 'sigma_det': 2.0,
                'common_path': True, 'psi_common': True, 'norm': 'ema', 't_burn': t_burn}
     scenarios = {
         'ideal':         {},
         'range_2pi':     {'act_range': 2 * np.pi},
         'piezo':         {'f_act': 10e3, 'act_range': 4 * np.pi},
-        'latency_1':     {'delay_iter': 1},
         'chan_noise_1k': {'sigma_psi': 1.0, 'f_psi': 1e3},
-        'detector_1e':   {'sigma_det': 1.0},
     }
 
     # ---- 3. generator, sequence length, photon reference ----

@@ -615,7 +615,7 @@ def simulate_spgd(trace, cfg, rng):
     hist = []                                           # (J+, J-, s) per iteration, for the delay
     norm = cfg.get('norm', 'instant')         # 'instant' = old (J+ - J-)/(J+ + J-); 'ema' = running average
     beta = min(1.0, 1.0 / (cfg.get('norm_tau', 0.5e-3) * cfg['f_iter']))   # weight of each new pair
-    J_floor = max(1.0, cfg['sigma_det'] ** 2) # photons; keeps the denominator above the noise
+    J_floor = max(1.0, 1.5 * cfg['sigma_det'] * np.sqrt(beta))
     g_clip = cfg.get('g_clip', np.inf)        # optional hard limit on |g|
     J_avg = None
     n_resets = np.zeros((G, B))                         # 2 pi resets, summed over channels
