@@ -490,6 +490,65 @@ class FFPhaseCNN(Model):
         self.call(dummy, training=False)
         super().build(input_shape)
 
+class ClipRange(tf.keras.constraints.Constraint):
+    def __init__(self, lo, hi):
+        self.lo, self.hi = lo, hi
+    def __call__(self, w):
+        return tf.keras.ops.clip(w, self.lo, self.hi)
+    def get_config(self):
+        return {'lo': self.lo, 'hi': self.hi}
+
+class SPGD_DL_Model(Model):
+    def __init__(self, filt_count = 32, model_type = 'actor', **kwargs):
+        super().__init__(**kwargs)
+        self.window_length = 100
+        self.model_type = model_type
+        if model_type == 'actor':
+            out_init = tf.keras.initializers.Orthogonal(gain=0.01)
+            output_count = 4
+            self.log_std = self.add_weight(
+                name='log_std', shape=(4,),
+                initializer=tf.keras.initializers.Constant(np.log([0.4, 1.0, 0.7, 0.7])),
+                trainable=True, constraint=ClipRange(-3.0, 0.5))
+        elif model_type == 'critic':
+            out_init = tf.keras.initializers.Orthogonal(1.0)
+            output_count = 1
+            self.priv_input_layer = layers.Dense(32, activation='tanh')
+        else:
+            raise ValueError("invalid model type")
+        self.filter_count = int(filt_count)
+        self.crop = tf.keras.Sequential([
+            layers.Cropping1D((self.window_length - 1, 0)),
+            layers.Flatten(),
+             ], name = 'crop_flatten')
+        self.average = layers.GlobalAveragePooling1D()
+        self.concatenate = layers.Concatenate()
+        self.conv_1d = tf.keras.Sequential([
+            layers.Conv1D(self.filter_count, 5, padding = 'causal', dilation_rate = 1, activation = 'relu'),
+            layers.Conv1D(self.filter_count, 5, padding = 'causal', dilation_rate = 2, activation = 'relu'),
+            layers.Conv1D(2 * self.filter_count, 5, padding = 'causal', dilation_rate = 4, activation = 'relu'),
+            layers.Conv1D(2 * self.filter_count, 5, padding = 'causal', dilation_rate = 8, activation = 'relu'),
+            layers.Conv1D(2 * self.filter_count, 5, padding = 'causal', dilation_rate = 16, activation = 'relu'),
+        ], name = "convolutional_layer")
+        self.deep_layer = tf.keras.Sequential([
+            layers.Dense(64, activation='leaky_relu', kernel_initializer='he_normal'),
+            layers.Dense(64, activation='leaky_relu', kernel_initializer='he_normal'),
+            layers.Dense(output_count, kernel_initializer=out_init, bias_initializer='zeros'),
+        ], name = 'coeff_head')
+
+    def call(self, inputs, input_time, prior_settings, training = None, priv_input = None):
+        if self.model_type == 'critic' and priv_input == None:
+            raise ValueError('privileged input not provided to critic')
+        conv_input = self.conv_1d(inputs, training = training)
+        last_output = self.crop(conv_input)
+        conv_avg = self.average(conv_input)
+        if self.model_type == 'critic':
+            priv_input = self.priv_input_layer(priv_input)
+            conv_avg = self.concatenate([conv_avg, priv_input])
+        flattened = self.concatenate([last_output, conv_avg, input_time, prior_settings])
+        output = self.deep_layer(flattened)
+        return output
+
 class DatasetStore:
     def __init__(self, h5_path, image_shape, num_channels, flush_count = 8, initial_size = 100, with_diversity = False):
         self.h5_path = Path(h5_path)
